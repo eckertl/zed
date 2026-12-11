@@ -8,6 +8,7 @@ mod config_options;
 mod context_server_configuration;
 pub(crate) mod conversation_view;
 mod custom_compact_acp;
+mod custom_early_composer;
 mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;

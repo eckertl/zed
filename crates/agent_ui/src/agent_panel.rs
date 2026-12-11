@@ -1953,7 +1953,8 @@ impl AgentPanel {
 
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
         let cv = draft.read(cx);
-        if cv.has_pending_selections() || cv.has_saved_input() {
+        if cv.has_pending_selections() || cv.has_saved_input() || cv.has_early_composer_content(cx)
+        {
             return true;
         }
         if let Some(thread_view) = cv.active_thread() {
@@ -3121,6 +3122,7 @@ impl AgentPanel {
 
             if agent_matches
                 || has_editor_content
+                || draft.read(cx).has_early_composer_content(cx)
                 || draft.read(cx).has_pending_selections()
                 || !draft_is_active
             {
@@ -4361,7 +4363,10 @@ impl AgentPanel {
             .iter()
             .filter(|(_id, view)| {
                 let view = view.read(cx);
-                if view.has_pending_selections() || view.has_saved_input() {
+                if view.has_pending_selections()
+                    || view.has_saved_input()
+                    || view.has_early_composer_content(cx)
+                {
                     return false;
                 }
                 let Some(thread_view) = view.root_thread_view() else {

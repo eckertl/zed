@@ -852,6 +852,7 @@ pub struct ConversationView {
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
     request_elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
+    early_composer: Option<Entity<crate::custom_early_composer::EarlyComposer>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1162,31 +1163,44 @@ impl ConversationView {
         .detach();
 
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
+        let is_new_thread = resume_session_id.is_none() && initial_content.is_none();
+        let server_state = Self::initial_state(
+            agent.clone(),
+            connection_store.clone(),
+            connection_key.clone(),
+            resume_session_id.clone(),
+            work_dirs,
+            title,
+            project.clone(),
+            initial_content,
+            source,
+            true,
+            window,
+            cx,
+        );
+        let early_composer = crate::custom_early_composer::maybe_new(
+            is_new_thread,
+            matches!(server_state, ServerState::Loading { .. }),
+            agent.agent_id(),
+            &agent_server_store,
+            workspace.clone(),
+            project.downgrade(),
+            thread_store.clone(),
+            window,
+            cx,
+        );
 
         Self {
-            agent: agent.clone(),
-            connection_store: connection_store.clone(),
-            connection_key: connection_key.clone(),
+            agent,
+            connection_store,
+            connection_key,
             agent_server_store,
             workspace,
-            project: project.clone(),
+            project,
             thread_store,
             thread_id,
-            root_session_id: resume_session_id.clone(),
-            server_state: Self::initial_state(
-                agent.clone(),
-                connection_store,
-                connection_key,
-                resume_session_id,
-                work_dirs,
-                title,
-                project,
-                initial_content,
-                source,
-                true,
-                window,
-                cx,
-            ),
+            root_session_id: resume_session_id,
+            server_state,
             recovery: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
@@ -1199,6 +1213,7 @@ impl ConversationView {
             draft_prompt_persist_task: None,
             code_span_resolver,
             request_elicitation_form_states: HashMap::default(),
+            early_composer,
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
         }
@@ -1226,6 +1241,12 @@ impl ConversationView {
                 .is_some_and(|next_connection| Rc::ptr_eq(&connection, next_connection))
         {
             self.request_elicitation_form_states.clear();
+        }
+
+        if matches!(&state, ServerState::LoadError { .. })
+            || matches!(&state, ServerState::Connected(connected) if !connected.auth_state.is_ok())
+        {
+            crate::custom_early_composer::on_loading_interrupted(&self.early_composer, cx);
         }
 
         self.server_state = state;
@@ -1329,6 +1350,7 @@ impl ConversationView {
 
         self.clear_resolved_request_elicitations(cx);
         self.loading_status = None;
+        crate::custom_early_composer::set_loading_status(&self.early_composer, None, cx);
 
         let state = Self::initial_state(
             self.agent.clone(),
@@ -1390,6 +1412,11 @@ impl ConversationView {
                 }
                 AgentConnectionEntryEvent::LoadingStatusChanged(status) => {
                     this.loading_status = status.clone();
+                    crate::custom_early_composer::set_loading_status(
+                        &this.early_composer,
+                        status.clone(),
+                        cx,
+                    );
                     cx.notify();
                 }
             });
@@ -1547,6 +1574,13 @@ impl ConversationView {
                             });
                         }
 
+                        let early_handoff = crate::custom_early_composer::handoff_to_thread_view(
+                            &mut this.early_composer,
+                            &current,
+                            window,
+                            cx,
+                        );
+
                         if this.has_pending_selections() {
                             current.update(cx, |thread, cx| {
                                 thread.message_editor.update(cx, |editor, cx| {
@@ -1557,7 +1591,9 @@ impl ConversationView {
                             });
                         }
 
-                        if this.focus_handle.contains_focused(window, cx) {
+                        if early_handoff.was_focused
+                            || this.focus_handle.contains_focused(window, cx)
+                        {
                             current
                                 .read(cx)
                                 .message_editor
@@ -1574,7 +1610,7 @@ impl ConversationView {
                                 auth_state: AuthState::Ok,
                                 deferred_start: None,
                                 active_id: Some(root_session_id.clone()),
-                                threads: HashMap::from_iter([(root_session_id, current)]),
+                                threads: HashMap::from_iter([(root_session_id, current.clone())]),
                                 conversation,
                                 _connection_entry_subscription: connection_entry_subscription,
                                 _request_elicitation_subscription: request_elicitation_subscription,
@@ -1583,6 +1619,9 @@ impl ConversationView {
                         );
                         if let Some(recovery) = this.recovery.take() {
                             this.saved_submissions.extend(recovery.submissions);
+                        }
+                        if early_handoff.should_auto_submit {
+                            current.update(cx, |view, cx| view.send(window, cx));
                         }
                     }
                     Err(err) => {
@@ -1920,6 +1959,9 @@ impl ConversationView {
                     this.focus_handle.focus(window, cx)
                 }
             } else {
+                if crate::custom_early_composer::is_focused(&this.early_composer, window, cx) {
+                    this.focus_handle.focus(window, cx);
+                }
                 let request_elicitation_subscription =
                     Self::request_elicitation_subscription(&connection, cx);
                 let deferred_start = match (&this.server_state, resume_start) {
@@ -1951,6 +1993,9 @@ impl ConversationView {
     }
 
     fn handle_load_error(&mut self, err: LoadError, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::custom_early_composer::is_focused(&self.early_composer, window, cx) {
+            self.focus_handle.focus(window, cx);
+        }
         if let Some(view) = self.root_thread_view() {
             if view
                 .read(cx)
@@ -3854,7 +3899,20 @@ impl ConversationView {
                     editor.focus_handle(cx).focus(window, cx);
                 })
             });
+        } else {
+            crate::custom_early_composer::insert_dragged_files(
+                &self.early_composer,
+                self.is_loading(),
+                paths,
+                added_worktrees,
+                window,
+                cx,
+            );
         }
+    }
+
+    pub(crate) fn has_early_composer_content(&self, cx: &App) -> bool {
+        crate::custom_early_composer::has_content(&self.early_composer, cx)
     }
 
     pub(crate) fn has_pending_selections(&self) -> bool {
@@ -4025,6 +4083,13 @@ impl ConversationView {
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         self.active_thread()
             .map(|thread| thread.read(cx).activation_focus_handle(cx))
+            .or_else(|| {
+                crate::custom_early_composer::activation_focus_handle(
+                    &self.early_composer,
+                    self.is_loading(),
+                    cx,
+                )
+            })
             .unwrap_or_else(|| self.focus_handle.clone())
     }
 }
@@ -4064,25 +4129,29 @@ impl Render for ConversationView {
             self.active_thread_renders_request_elicitations();
         let content = match &self.server_state {
             ServerState::Loading { .. } => {
-                let label_text = self
-                    .loading_status
-                    .clone()
-                    .unwrap_or_else(|| "Loading…".into());
-                v_flex()
-                    .flex_1()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Label::new(label_text).color(Color::Muted).with_animation(
-                            "loading-agent-label",
-                            Animation::new(Duration::from_secs(2))
-                                .repeat()
-                                .with_easing(pulsating_between(0.3, 0.7)),
-                            |label, delta| label.alpha(delta),
-                        ),
-                    )
-                    .into_any()
+                if let Some(early_composer) = &self.early_composer {
+                    crate::custom_early_composer::render(early_composer)
+                } else {
+                    let label_text = self
+                        .loading_status
+                        .clone()
+                        .unwrap_or_else(|| "Loading…".into());
+                    v_flex()
+                        .flex_1()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Label::new(label_text).color(Color::Muted).with_animation(
+                                "loading-agent-label",
+                                Animation::new(Duration::from_secs(2))
+                                    .repeat()
+                                    .with_easing(pulsating_between(0.3, 0.7)),
+                                |label, delta| label.alpha(delta),
+                            ),
+                        )
+                        .into_any()
+                }
             }
             ServerState::LoadError { error: e, .. } => v_flex()
                 .flex_1()

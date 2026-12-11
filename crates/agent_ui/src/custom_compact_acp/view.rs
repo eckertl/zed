@@ -180,11 +180,11 @@ pub fn render_compact_tool_row(
         .justify_between()
         .when(expandable, |this| {
             let tool_call_id = tool_call.id.clone();
-            let hover_bg = cx
-                .theme()
-                .colors()
-                .element_hover
-                .opacity(if in_group { 0.5 } else { 0.6 });
+            let hover_bg =
+                cx.theme()
+                    .colors()
+                    .element_hover
+                    .opacity(if in_group { 0.5 } else { 0.6 });
             this.cursor(CursorStyle::PointingHand)
                 .hover(move |style| style.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -272,10 +272,26 @@ pub fn render_compact_narration(
     window: &Window,
     cx: &Context<ThreadView>,
 ) -> AnyElement {
-    let mut markdown_style =
-        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx);
-    markdown_style.base_text_style.font_size = thread_view.tool_name_font_size().into();
-    markdown_style.inline_code.font_size = Some(thread_view.tool_name_font_size().into());
+    let markdown_style = if in_group {
+        MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
+    } else {
+        let mut style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx);
+        let font_size = thread_view.tool_name_font_size();
+        style.base_text_style.font_size = font_size.into();
+        style.container_style.text.font_size = Some(font_size.into());
+        style.inline_code.font_size = Some(font_size.into());
+        style
+    };
+    let label_color = if in_group {
+        Color::Default
+    } else {
+        Color::Muted
+    };
+    let label_size = if in_group {
+        LabelSize::Default
+    } else {
+        LabelSize::Small
+    };
 
     let mut rendered_chunks: Vec<AnyElement> = Vec::new();
     for (chunk_ix, chunk) in message.chunks.iter().enumerate() {
@@ -297,8 +313,8 @@ pub fn render_compact_narration(
                         } else if let Some(link) = content.resource_link() {
                             Some(
                                 Label::new(link.name.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
+                                    .size(label_size)
+                                    .color(label_color)
                                     .into_any_element(),
                             )
                         } else if let Some((resource, _)) = content.embedded_resource() {
@@ -313,8 +329,8 @@ pub fn render_compact_narration(
                             };
                             Some(
                                 Label::new(uri)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
+                                    .size(label_size)
+                                    .color(label_color)
                                     .into_any_element(),
                             )
                         } else {
@@ -336,9 +352,9 @@ pub fn render_compact_narration(
             }
             AssistantMessageChunk::Thought { block, .. } => {
                 if block.visible_content(cx) {
-                    rendered_chunks.push(thread_view.render_thinking_block(
-                        entry_ix, chunk_ix, block, window, cx,
-                    ));
+                    rendered_chunks.push(
+                        thread_view.render_thinking_block(entry_ix, chunk_ix, block, window, cx),
+                    );
                 }
             }
         }

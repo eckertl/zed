@@ -70,7 +70,9 @@ pub struct ToolGroupRun {
     pub entry_indices: Vec<usize>,
     pub tool_count: usize,
     pub thought_count: usize,
+    pub narration_count: usize,
     pub failed_count: usize,
+    pub has_unresolved_failure: bool,
     pub category_counts: ToolCategoryCounts,
 }
 
@@ -92,44 +94,71 @@ impl ToolGroupRun {
         }
     }
 
-    pub fn contains_index(&self, index: usize) -> bool {
-        index >= self.start_index && index <= self.end_index
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplayItem<T> {
     Single(T),
+    LiveNarration(T),
+    FinalResponse(T),
     ToolGroup(ToolGroupRun),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntryClassification {
+pub enum BaseEntryKind {
+    TurnBoundary,
+    Barrier,
+    ActiveTool,
     CompletedTool {
         id: SharedString,
         category: ToolCategory,
         failed: bool,
     },
     CompletedThought,
+    VisibleAssistantMessage,
+    StreamingTail,
     Invisible,
-    Ungroupable,
 }
 
-pub fn group_entries(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryClassification {
+    TurnBoundary,
+    Barrier,
+    ActiveTool,
+    CompletedTool {
+        id: SharedString,
+        category: ToolCategory,
+        failed: bool,
+    },
+    CompletedThought,
+    IntermediateNarration,
+    LiveNarration,
+    FinalResponse,
+    StreamingTail,
+    Invisible,
+}
+
+pub fn classify_and_group_entries(
     thread: &AcpThread,
     compact_acp_steps: bool,
     cx: &App,
-) -> Vec<DisplayItem<usize>> {
+) -> (Vec<EntryClassification>, Vec<DisplayItem<usize>>) {
     let entry_count = thread.entries().len();
     if !compact_acp_steps {
-        return (0..entry_count).map(DisplayItem::Single).collect();
+        return (
+            Vec::new(),
+            (0..entry_count).map(DisplayItem::Single).collect(),
+        );
     }
 
-    let classifications = classify_thread_entries(thread, cx);
-    group_classified_entries(&classifications, true)
+    let is_generating = matches!(thread.status(), ThreadStatus::Generating);
+    let base_kinds = classify_base_entries(thread, is_generating, cx);
+    let classifications = resolve_turn_classifications(&base_kinds, is_generating);
+    let items = group_classified_entries(&classifications, true);
+    (classifications, items)
 }
 
-pub fn classify_thread_entries(thread: &AcpThread, cx: &App) -> Vec<EntryClassification> {
+fn classify_base_entries(thread: &AcpThread, is_generating: bool, cx: &App) -> Vec<BaseEntryKind> {
     let mut pending_permission_tool_ids: HashSet<acp_v2::ToolCallId> = HashSet::default();
     for request in thread.pending_permission_requests() {
         if let Some(tool_call_id) = request.legacy_tool_call_id() {
@@ -142,7 +171,6 @@ pub fn classify_thread_entries(thread: &AcpThread, cx: &App) -> Vec<EntryClassif
         }
     }
 
-    let is_generating = matches!(thread.status(), ThreadStatus::Generating);
     let entries = thread.entries();
     let last_index = entries.len().saturating_sub(1);
 
@@ -150,7 +178,7 @@ pub fn classify_thread_entries(thread: &AcpThread, cx: &App) -> Vec<EntryClassif
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            classify_entry(
+            classify_base_entry(
                 entry,
                 index == last_index && is_generating,
                 &pending_permission_tool_ids,
@@ -160,39 +188,23 @@ pub fn classify_thread_entries(thread: &AcpThread, cx: &App) -> Vec<EntryClassif
         .collect()
 }
 
-pub fn is_completed_groupable_tool(
-    tool_call: &ToolCall,
-    pending_permission_tool_ids: &HashSet<acp_v2::ToolCallId>,
-    cx: &App,
-) -> bool {
-    if matches!(
-        tool_call.status(),
-        ToolCallStatus::Pending
-            | ToolCallStatus::WaitingForConfirmation
-            | ToolCallStatus::InProgress
-            | ToolCallStatus::Paused
-    ) || tool_call.authorization_id().is_some()
-        || pending_permission_tool_ids.contains(&tool_call.id)
-    {
-        return false;
-    }
-
-    if matches!(tool_call.status(), ToolCallStatus::Canceled)
-        && !tool_call_has_visible_content(tool_call, cx)
-    {
-        return false;
-    }
-
-    true
-}
-
-fn classify_entry(
+fn classify_base_entry(
     entry: &AgentThreadEntry,
     is_streaming_tail: bool,
     pending_permission_tool_ids: &HashSet<acp_v2::ToolCallId>,
     cx: &App,
-) -> EntryClassification {
+) -> BaseEntryKind {
     match entry {
+        AgentThreadEntry::UserMessage(message) => {
+            if message.content.source_blocks().is_empty() {
+                BaseEntryKind::Invisible
+            } else {
+                BaseEntryKind::TurnBoundary
+            }
+        }
+        AgentThreadEntry::Elicitation(_)
+        | AgentThreadEntry::ContextCompaction(_)
+        | AgentThreadEntry::SessionMessage(_) => BaseEntryKind::Barrier,
         AgentThreadEntry::ToolCall(tool_call) => {
             if matches!(
                 tool_call.status(),
@@ -203,13 +215,13 @@ fn classify_entry(
             ) || tool_call.authorization_id().is_some()
                 || pending_permission_tool_ids.contains(&tool_call.id)
             {
-                return EntryClassification::Ungroupable;
+                return BaseEntryKind::ActiveTool;
             }
 
             if matches!(tool_call.status(), ToolCallStatus::Canceled)
                 && !tool_call_has_visible_content(tool_call, cx)
             {
-                return EntryClassification::Invisible;
+                return BaseEntryKind::Invisible;
             }
 
             let failed = matches!(
@@ -217,7 +229,7 @@ fn classify_entry(
                 ToolCallStatus::Failed | ToolCallStatus::Rejected | ToolCallStatus::Canceled
             );
 
-            EntryClassification::CompletedTool {
+            BaseEntryKind::CompletedTool {
                 id: SharedString::from(tool_call.id.0.clone()),
                 category: classify_tool_call(tool_call, cx),
                 failed,
@@ -225,7 +237,7 @@ fn classify_entry(
         }
         AgentThreadEntry::AssistantMessage(message) => {
             if message.is_subagent_output || message.indented {
-                return EntryClassification::Ungroupable;
+                return BaseEntryKind::Barrier;
             }
 
             let mut has_visible_message = false;
@@ -246,28 +258,102 @@ fn classify_entry(
             }
 
             if has_visible_message {
-                EntryClassification::Ungroupable
+                if is_streaming_tail {
+                    BaseEntryKind::StreamingTail
+                } else {
+                    BaseEntryKind::VisibleAssistantMessage
+                }
             } else if has_visible_thought {
                 if is_streaming_tail {
-                    EntryClassification::Ungroupable
+                    BaseEntryKind::StreamingTail
                 } else {
-                    EntryClassification::CompletedThought
+                    BaseEntryKind::CompletedThought
                 }
             } else {
-                EntryClassification::Invisible
+                BaseEntryKind::Invisible
             }
         }
-        AgentThreadEntry::UserMessage(message) => {
-            if message.content.source_blocks().is_empty() {
-                EntryClassification::Invisible
-            } else {
-                EntryClassification::Ungroupable
-            }
-        }
-        AgentThreadEntry::Elicitation(_)
-        | AgentThreadEntry::ContextCompaction(_)
-        | AgentThreadEntry::SessionMessage(_) => EntryClassification::Ungroupable,
     }
+}
+
+pub fn resolve_turn_classifications(
+    base_kinds: &[BaseEntryKind],
+    is_generating: bool,
+) -> Vec<EntryClassification> {
+    let mut result = Vec::with_capacity(base_kinds.len());
+    let mut cursor = 0;
+
+    while let Some(current) = base_kinds.get(cursor) {
+        match current {
+            BaseEntryKind::TurnBoundary => {
+                result.push(EntryClassification::TurnBoundary);
+                cursor += 1;
+            }
+            BaseEntryKind::Barrier => {
+                result.push(EntryClassification::Barrier);
+                cursor += 1;
+            }
+            _ => {
+                let segment_start = cursor;
+                while let Some(kind) = base_kinds.get(cursor) {
+                    if matches!(kind, BaseEntryKind::TurnBoundary | BaseEntryKind::Barrier) {
+                        break;
+                    }
+                    cursor += 1;
+                }
+                let segment = &base_kinds[segment_start..cursor];
+
+                let last_tool_offset = segment.iter().rposition(|kind| {
+                    matches!(
+                        kind,
+                        BaseEntryKind::CompletedTool { .. } | BaseEntryKind::ActiveTool
+                    )
+                });
+
+                for (offset, kind) in segment.iter().enumerate() {
+                    let classification = match kind {
+                        BaseEntryKind::TurnBoundary => EntryClassification::TurnBoundary,
+                        BaseEntryKind::Barrier => EntryClassification::Barrier,
+                        BaseEntryKind::ActiveTool => EntryClassification::ActiveTool,
+                        BaseEntryKind::CompletedTool {
+                            id,
+                            category,
+                            failed,
+                        } => EntryClassification::CompletedTool {
+                            id: id.clone(),
+                            category: *category,
+                            failed: *failed,
+                        },
+                        BaseEntryKind::CompletedThought => EntryClassification::CompletedThought,
+                        BaseEntryKind::StreamingTail => EntryClassification::StreamingTail,
+                        BaseEntryKind::Invisible => EntryClassification::Invisible,
+                        BaseEntryKind::VisibleAssistantMessage => {
+                            if let Some(last_tool) = last_tool_offset
+                                && offset < last_tool
+                            {
+                                let next_visible = segment.get(offset + 1..).and_then(|tail| {
+                                    tail.iter()
+                                        .find(|entry| !matches!(entry, BaseEntryKind::Invisible))
+                                });
+                                if is_generating
+                                    && matches!(next_visible, Some(BaseEntryKind::ActiveTool))
+                                {
+                                    EntryClassification::LiveNarration
+                                } else {
+                                    EntryClassification::IntermediateNarration
+                                }
+                            } else {
+                                EntryClassification::FinalResponse
+                            }
+                        }
+                    };
+                    result.push(classification);
+                }
+            }
+        }
+    }
+
+    result
 }
 
 fn tool_call_has_visible_content(tool_call: &ToolCall, cx: &App) -> bool {
@@ -307,10 +393,24 @@ pub fn group_classified_entries(
         match classification {
             EntryClassification::CompletedTool { .. }
             | EntryClassification::CompletedThought
+            | EntryClassification::IntermediateNarration
             | EntryClassification::Invisible => {
                 pending_run.push(index);
             }
-            EntryClassification::Ungroupable => {
+            EntryClassification::LiveNarration => {
+                flush_pending_run(&pending_run, classifications, &mut result);
+                pending_run.clear();
+                result.push(DisplayItem::LiveNarration(index));
+            }
+            EntryClassification::FinalResponse => {
+                flush_pending_run(&pending_run, classifications, &mut result);
+                pending_run.clear();
+                result.push(DisplayItem::FinalResponse(index));
+            }
+            EntryClassification::TurnBoundary
+            | EntryClassification::Barrier
+            | EntryClassification::ActiveTool
+            | EntryClassification::StreamingTail => {
                 flush_pending_run(&pending_run, classifications, &mut result);
                 pending_run.clear();
                 result.push(DisplayItem::Single(index));
@@ -322,6 +422,23 @@ pub fn group_classified_entries(
     result
 }
 
+fn has_subsequent_successful_tool_in_turn(
+    classifications: &[EntryClassification],
+    failed_index: usize,
+) -> bool {
+    classifications
+        .get(failed_index + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .take_while(|classification| !matches!(classification, EntryClassification::TurnBoundary))
+        .any(|classification| {
+            matches!(
+                classification,
+                EntryClassification::CompletedTool { failed: false, .. }
+            )
+        })
+}
+
 fn flush_pending_run(
     pending_run: &[usize],
     classifications: &[EntryClassification],
@@ -331,9 +448,12 @@ fn flush_pending_run(
         return;
     }
 
-    let first_visible = pending_run
-        .iter()
-        .position(|&index| !matches!(classifications[index], EntryClassification::Invisible));
+    let first_visible = pending_run.iter().position(|&index| {
+        !matches!(
+            classifications.get(index),
+            Some(EntryClassification::Invisible)
+        )
+    });
     let Some(first_visible) = first_visible else {
         for &index in pending_run {
             output.push(DisplayItem::Single(index));
@@ -343,7 +463,12 @@ fn flush_pending_run(
 
     let last_visible = pending_run
         .iter()
-        .rposition(|&index| !matches!(classifications[index], EntryClassification::Invisible))
+        .rposition(|&index| {
+            !matches!(
+                classifications.get(index),
+                Some(EntryClassification::Invisible)
+            )
+        })
         .unwrap_or(first_visible);
 
     for &index in &pending_run[..first_visible] {
@@ -353,37 +478,51 @@ fn flush_pending_run(
     let core_slice = &pending_run[first_visible..=last_visible];
     let mut tool_count = 0usize;
     let mut thought_count = 0usize;
+    let mut narration_count = 0usize;
     let mut failed_count = 0usize;
     let mut first_tool_id: Option<SharedString> = None;
+    let mut last_failed_index: Option<usize> = None;
     let mut category_counts = ToolCategoryCounts::default();
 
     for &index in core_slice {
-        match &classifications[index] {
-            EntryClassification::CompletedTool {
+        match classifications.get(index) {
+            Some(EntryClassification::CompletedTool {
                 id,
                 category,
                 failed,
-            } => {
+            }) => {
                 tool_count += 1;
                 if first_tool_id.is_none() {
                     first_tool_id = Some(id.clone());
                 }
                 if *failed {
                     failed_count += 1;
+                    last_failed_index = Some(index);
                 }
                 category_counts.record(*category);
             }
-            EntryClassification::CompletedThought => {
+            Some(EntryClassification::CompletedThought) => {
                 thought_count += 1;
             }
-            EntryClassification::Invisible | EntryClassification::Ungroupable => {}
+            Some(EntryClassification::IntermediateNarration) => {
+                narration_count += 1;
+            }
+            _ => {}
         }
     }
 
-    let should_group = tool_count >= 2 || (tool_count >= 1 && thought_count >= 1);
-    if should_group && let Some(group_id) = first_tool_id {
-        let start_index = core_slice[0];
-        let end_index = core_slice[core_slice.len() - 1];
+    let should_group =
+        tool_count >= 2 || (tool_count >= 1 && (thought_count >= 1 || narration_count >= 1));
+    if should_group
+        && let Some(group_id) = first_tool_id
+        && let (Some(&start_index), Some(&end_index)) = (core_slice.first(), core_slice.last())
+    {
+        let has_unresolved_failure = match last_failed_index {
+            None => false,
+            Some(failed_index) => {
+                !has_subsequent_successful_tool_in_turn(classifications, failed_index)
+            }
+        };
         output.push(DisplayItem::ToolGroup(ToolGroupRun {
             key: GroupKey(group_id),
             start_index,
@@ -391,7 +530,9 @@ fn flush_pending_run(
             entry_indices: core_slice.to_vec(),
             tool_count,
             thought_count,
+            narration_count,
             failed_count,
+            has_unresolved_failure,
             category_counts,
         }));
     } else {
@@ -409,107 +550,224 @@ fn flush_pending_run(
 mod tests {
     use super::*;
 
-    fn tool(id: &'static str, category: ToolCategory, failed: bool) -> EntryClassification {
-        EntryClassification::CompletedTool {
+    fn base_tool(id: &'static str, category: ToolCategory, failed: bool) -> BaseEntryKind {
+        BaseEntryKind::CompletedTool {
             id: SharedString::from(id),
             category,
             failed,
         }
     }
 
+    fn group_from_base(
+        base: &[BaseEntryKind],
+        is_generating: bool,
+        compact_acp_steps: bool,
+    ) -> Vec<DisplayItem<usize>> {
+        let classifications = resolve_turn_classifications(base, is_generating);
+        group_classified_entries(&classifications, compact_acp_steps)
+    }
+
     #[test]
-    fn contiguous_completed_tools_collapse_into_single_group() {
+    fn multi_batch_turn_with_interleaved_status_messages_collapses_into_one_group() {
         let entries = vec![
-            EntryClassification::Ungroupable,
-            tool("t1", ToolCategory::Read, false),
-            tool("t2", ToolCategory::Edit, false),
-            tool("t3", ToolCategory::Command, false),
-            tool("t4", ToolCategory::Edit, true),
-            EntryClassification::Ungroupable,
+            BaseEntryKind::TurnBoundary,
+            base_tool("t1", ToolCategory::Command, false),
+            base_tool("t2", ToolCategory::Command, false),
+            base_tool("t3", ToolCategory::Read, false),
+            base_tool("t4", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("t5", ToolCategory::Command, true),
+            base_tool("t6", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("t7", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("t8", ToolCategory::Command, false),
+            base_tool("t9", ToolCategory::Command, false),
+            base_tool("t10", ToolCategory::Command, false),
+            base_tool("t11", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("t12", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
         ];
 
-        let grouped = group_classified_entries(&entries, true);
+        let grouped = group_from_base(&entries, false, true);
         assert_eq!(grouped.len(), 3);
         assert_eq!(grouped[0], DisplayItem::Single(0));
-        assert_eq!(grouped[2], DisplayItem::Single(5));
+        assert_eq!(grouped[2], DisplayItem::FinalResponse(17));
 
         match &grouped[1] {
             DisplayItem::ToolGroup(group) => {
                 assert_eq!(group.key, GroupKey(SharedString::from("t1")));
                 assert_eq!(group.start_index, 1);
-                assert_eq!(group.end_index, 4);
-                assert_eq!(group.tool_count, 4);
+                assert_eq!(group.end_index, 16);
+                assert_eq!(group.tool_count, 12);
+                assert_eq!(group.narration_count, 4);
                 assert_eq!(group.failed_count, 1);
-                assert_eq!(group.summary_text(), "4 steps (2 edits, 1 command, 1 read)");
+                assert!(!group.has_unresolved_failure);
+                assert_eq!(group.summary_text(), "12 steps (11 commands, 1 read)");
             }
-            DisplayItem::Single(_) => panic!("expected ToolGroup"),
+            other => panic!("expected ToolGroup, got {other:?}"),
         }
     }
 
     #[test]
-    fn active_or_confirmation_tool_stays_ungrouped_and_splits_runs() {
+    fn turn_ending_on_failed_tool_sets_has_unresolved_failure() {
         let entries = vec![
-            tool("t1", ToolCategory::Read, false),
-            tool("t2", ToolCategory::Read, false),
-            EntryClassification::Ungroupable,
-            tool("t4", ToolCategory::Command, false),
-            tool("t5", ToolCategory::Edit, false),
+            BaseEntryKind::TurnBoundary,
+            base_tool("t1", ToolCategory::Read, false),
+            base_tool("t2", ToolCategory::Command, true),
+            BaseEntryKind::VisibleAssistantMessage,
+            BaseEntryKind::TurnBoundary,
+            base_tool("t3", ToolCategory::Command, false),
+            base_tool("t4", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
         ];
 
-        let grouped = group_classified_entries(&entries, true);
-        assert_eq!(grouped.len(), 3);
-        assert!(
-            matches!(grouped[0], DisplayItem::ToolGroup(ref g) if g.start_index == 0 && g.end_index == 1)
-        );
-        assert_eq!(grouped[1], DisplayItem::Single(2));
-        assert!(
-            matches!(grouped[2], DisplayItem::ToolGroup(ref g) if g.start_index == 3 && g.end_index == 4)
-        );
+        let grouped = group_from_base(&entries, false, true);
+        match &grouped[1] {
+            DisplayItem::ToolGroup(group) => {
+                assert_eq!(group.failed_count, 1);
+                assert!(group.has_unresolved_failure);
+            }
+            other => panic!("expected first turn ToolGroup, got {other:?}"),
+        }
+        match &grouped[4] {
+            DisplayItem::ToolGroup(group) => {
+                assert_eq!(group.failed_count, 0);
+                assert!(!group.has_unresolved_failure);
+            }
+            other => panic!("expected second turn ToolGroup, got {other:?}"),
+        }
     }
 
     #[test]
-    fn human_readable_assistant_text_splits_groups() {
-        let entries = vec![
-            tool("t1", ToolCategory::Read, false),
-            EntryClassification::CompletedThought,
-            tool("t2", ToolCategory::Edit, false),
-            EntryClassification::Ungroupable,
-            tool("t3", ToolCategory::Command, false),
-            tool("t4", ToolCategory::Command, false),
+    fn generating_turn_keeps_active_tool_and_preceding_live_narration_visible_then_folds() {
+        let generating_entries = vec![
+            BaseEntryKind::TurnBoundary,
+            base_tool("t1", ToolCategory::Read, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("t2", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            BaseEntryKind::Invisible,
+            BaseEntryKind::ActiveTool,
         ];
 
-        let grouped = group_classified_entries(&entries, true);
-        assert_eq!(grouped.len(), 3);
-        match &grouped[0] {
+        let while_generating = group_from_base(&generating_entries, true, true);
+        assert_eq!(while_generating.len(), 5);
+        assert_eq!(while_generating[0], DisplayItem::Single(0));
+        match &while_generating[1] {
             DisplayItem::ToolGroup(group) => {
-                assert_eq!(group.start_index, 0);
+                assert_eq!(group.key, GroupKey(SharedString::from("t1")));
+                assert_eq!(group.start_index, 1);
+                assert_eq!(group.end_index, 3);
+                assert_eq!(group.tool_count, 2);
+                assert_eq!(group.narration_count, 1);
+            }
+            other => panic!("expected ToolGroup, got {other:?}"),
+        }
+        assert_eq!(while_generating[2], DisplayItem::LiveNarration(4));
+        assert_eq!(while_generating[3], DisplayItem::Single(5));
+        assert_eq!(while_generating[4], DisplayItem::Single(6));
+
+        let completed_entries = vec![
+            BaseEntryKind::TurnBoundary,
+            base_tool("t1", ToolCategory::Read, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("t2", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            BaseEntryKind::Invisible,
+            base_tool("t3", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+        ];
+
+        let after_completion = group_from_base(&completed_entries, false, true);
+        assert_eq!(after_completion.len(), 3);
+        assert_eq!(after_completion[0], DisplayItem::Single(0));
+        match &after_completion[1] {
+            DisplayItem::ToolGroup(group) => {
+                assert_eq!(group.key, GroupKey(SharedString::from("t1")));
+                assert_eq!(group.start_index, 1);
+                assert_eq!(group.end_index, 6);
+                assert_eq!(group.tool_count, 3);
+                assert_eq!(group.narration_count, 2);
+            }
+            other => panic!("expected folded ToolGroup, got {other:?}"),
+        }
+        assert_eq!(after_completion[2], DisplayItem::FinalResponse(7));
+    }
+
+    #[test]
+    fn barriers_and_turn_boundaries_never_merge_groups_or_fold_messages_across() {
+        let entries = vec![
+            BaseEntryKind::TurnBoundary,
+            base_tool("t1", ToolCategory::Read, false),
+            base_tool("t2", ToolCategory::Edit, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            BaseEntryKind::Barrier,
+            base_tool("t3", ToolCategory::Command, false),
+            base_tool("t4", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+            BaseEntryKind::TurnBoundary,
+            base_tool("t5", ToolCategory::Read, false),
+            base_tool("t6", ToolCategory::Read, false),
+        ];
+
+        let grouped = group_from_base(&entries, false, true);
+        assert_eq!(grouped.len(), 8);
+        assert_eq!(grouped[0], DisplayItem::Single(0));
+        assert!(matches!(
+            &grouped[1],
+            DisplayItem::ToolGroup(g) if g.start_index == 1 && g.end_index == 2 && g.tool_count == 2
+        ));
+        assert_eq!(grouped[2], DisplayItem::FinalResponse(3));
+        assert_eq!(grouped[3], DisplayItem::Single(4));
+        assert!(matches!(
+            &grouped[4],
+            DisplayItem::ToolGroup(g) if g.start_index == 5 && g.end_index == 6 && g.tool_count == 2
+        ));
+        assert_eq!(grouped[5], DisplayItem::FinalResponse(7));
+        assert_eq!(grouped[6], DisplayItem::Single(8));
+        assert!(matches!(
+            &grouped[7],
+            DisplayItem::ToolGroup(g) if g.start_index == 9 && g.end_index == 10 && g.tool_count == 2
+        ));
+    }
+
+    #[test]
+    fn single_tool_with_narration_or_thought_groups_and_anchors_to_tool_id() {
+        let entries = vec![
+            BaseEntryKind::TurnBoundary,
+            BaseEntryKind::VisibleAssistantMessage,
+            base_tool("first-tool", ToolCategory::Command, false),
+            BaseEntryKind::VisibleAssistantMessage,
+        ];
+
+        let grouped = group_from_base(&entries, false, true);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0], DisplayItem::Single(0));
+        match &grouped[1] {
+            DisplayItem::ToolGroup(group) => {
+                assert_eq!(group.key, GroupKey(SharedString::from("first-tool")));
+                assert_eq!(group.start_index, 1);
                 assert_eq!(group.end_index, 2);
-                assert_eq!(group.tool_count, 2);
-                assert_eq!(group.thought_count, 1);
+                assert_eq!(group.tool_count, 1);
+                assert_eq!(group.narration_count, 1);
             }
-            DisplayItem::Single(_) => panic!("expected first ToolGroup"),
+            other => panic!("expected ToolGroup, got {other:?}"),
         }
-        assert_eq!(grouped[1], DisplayItem::Single(3));
-        match &grouped[2] {
-            DisplayItem::ToolGroup(group) => {
-                assert_eq!(group.start_index, 4);
-                assert_eq!(group.end_index, 5);
-                assert_eq!(group.tool_count, 2);
-            }
-            DisplayItem::Single(_) => panic!("expected second ToolGroup"),
-        }
+        assert_eq!(grouped[2], DisplayItem::FinalResponse(3));
     }
 
     #[test]
     fn disabled_setting_leaves_entries_completely_ungrouped() {
         let entries = vec![
-            EntryClassification::Ungroupable,
-            tool("t1", ToolCategory::Read, false),
-            tool("t2", ToolCategory::Edit, false),
-            tool("t3", ToolCategory::Command, false),
+            BaseEntryKind::TurnBoundary,
+            base_tool("t1", ToolCategory::Read, false),
+            base_tool("t2", ToolCategory::Edit, false),
+            base_tool("t3", ToolCategory::Command, false),
         ];
 
-        let grouped = group_classified_entries(&entries, false);
+        let grouped = group_from_base(&entries, false, false);
         assert_eq!(
             grouped,
             vec![
@@ -524,14 +782,14 @@ mod tests {
     #[test]
     fn invisible_entries_between_tools_do_not_break_group() {
         let entries = vec![
-            EntryClassification::Invisible,
-            tool("t1", ToolCategory::Edit, false),
-            EntryClassification::Invisible,
-            tool("t2", ToolCategory::Command, false),
-            EntryClassification::Invisible,
+            BaseEntryKind::Invisible,
+            base_tool("t1", ToolCategory::Edit, false),
+            BaseEntryKind::Invisible,
+            base_tool("t2", ToolCategory::Command, false),
+            BaseEntryKind::Invisible,
         ];
 
-        let grouped = group_classified_entries(&entries, true);
+        let grouped = group_from_base(&entries, false, true);
         assert_eq!(grouped.len(), 3);
         assert_eq!(grouped[0], DisplayItem::Single(0));
         match &grouped[1] {
@@ -540,7 +798,7 @@ mod tests {
                 assert_eq!(group.end_index, 3);
                 assert_eq!(group.tool_count, 2);
             }
-            DisplayItem::Single(_) => panic!("expected ToolGroup"),
+            other => panic!("expected ToolGroup, got {other:?}"),
         }
         assert_eq!(grouped[2], DisplayItem::Single(4));
     }
@@ -548,14 +806,14 @@ mod tests {
     #[test]
     fn lone_thought_does_not_create_empty_group() {
         let entries = vec![
-            EntryClassification::CompletedThought,
-            EntryClassification::Ungroupable,
+            BaseEntryKind::CompletedThought,
+            BaseEntryKind::VisibleAssistantMessage,
         ];
 
-        let grouped = group_classified_entries(&entries, true);
+        let grouped = group_from_base(&entries, false, true);
         assert_eq!(
             grouped,
-            vec![DisplayItem::Single(0), DisplayItem::Single(1)]
+            vec![DisplayItem::Single(0), DisplayItem::FinalResponse(1)]
         );
     }
 }

@@ -1,7 +1,10 @@
-use acp_thread::{ToolCall, ToolCallStatus};
+use std::path::PathBuf;
+
+use acp_thread::{AssistantMessage, AssistantMessageChunk, ToolCall, ToolCallStatus};
 use agent_client_protocol::v2::schema as acp_v2;
 use file_icons::FileIcons;
 use gpui::{AnyElement, CursorStyle, Empty, IntoElement, SharedString, Window, div, px};
+use markdown::{MarkdownFont, MarkdownStyle};
 use ui::{
     ActiveTheme as _, Color, Context, FluentBuilder as _, Icon, IconName, IconSize,
     InteractiveElement as _, Label, LabelCommon as _, LabelSize, ParentElement as _,
@@ -14,6 +17,7 @@ use super::grouper::ToolGroupRun;
 use super::policy::{
     can_expand_compact_tool, compact_tool_header_for_call, needs_compact_collapse_bar,
 };
+use super::state::format_duration;
 
 pub fn render_group_row(
     thread_view: &ThreadView,
@@ -28,8 +32,13 @@ pub fn render_group_row(
         IconName::ChevronRight
     };
     let step_label = group.step_count_label();
+    let primary_label = match thread_view.compact_acp.duration_for(&group.key) {
+        Some(duration) => format!("Worked for {} · {step_label}", format_duration(duration)),
+        None => step_label,
+    };
     let breakdown = group.category_counts.format_breakdown();
     let failed_count = group.failed_count;
+    let has_unresolved_failure = group.has_unresolved_failure;
     let group_key = group.key.clone();
     let remeasure_range = group.start_index..group.end_index + 1;
     let row_id = SharedString::from(format!("compact-acp-group-{}", group.key.0));
@@ -76,7 +85,7 @@ pub fn render_group_row(
                                 } else {
                                     cx.theme().colors().text_muted
                                 })
-                                .child(step_label),
+                                .child(primary_label),
                         )
                         .when_some(breakdown, |this, breakdown| {
                             this.child(
@@ -97,22 +106,32 @@ pub fn render_group_row(
                     } else {
                         format!("{failed_count} failed")
                     };
-                    this.child(
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                Icon::new(IconName::Close)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Error),
-                            )
-                            .child(
+                    if has_unresolved_failure {
+                        this.child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::Close)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Error),
+                                )
+                                .child(
+                                    Label::new(failure_label)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Error),
+                                ),
+                        )
+                    } else {
+                        this.child(
+                            h_flex().flex_none().items_center().child(
                                 Label::new(failure_label)
                                     .size(LabelSize::XSmall)
-                                    .color(Color::Error),
+                                    .color(Color::Muted),
                             ),
-                    )
+                        )
+                    }
                 }),
         )
         .into_any_element()
@@ -126,7 +145,15 @@ pub fn render_compact_tool_row(
     window: &Window,
     cx: &Context<ThreadView>,
 ) -> AnyElement {
-    let header_text = compact_tool_header_for_call(tool_call, cx);
+    let workspace_roots: Vec<PathBuf> = thread_view
+        .thread
+        .read(cx)
+        .project()
+        .read(cx)
+        .worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect();
+    let header_text = compact_tool_header_for_call(tool_call, &workspace_roots, cx);
     let expandable = can_expand_compact_tool(tool_call, cx);
     let failed = matches!(tool_call.status(), ToolCallStatus::Failed);
     let rejected_or_canceled = matches!(
@@ -141,16 +168,25 @@ pub fn render_compact_tool_row(
         .id(row_id)
         .group(row_group_name.clone())
         .w_full()
-        .h(window.line_height())
-        .px_1p5()
+        .map(|this| {
+            if in_group {
+                this.h(window.line_height()).px_1p5().rounded_sm()
+            } else {
+                this.h(window.line_height() + px(2.0)).px_2().rounded_md()
+            }
+        })
         .gap_1p5()
         .items_center()
         .justify_between()
-        .rounded_sm()
         .when(expandable, |this| {
             let tool_call_id = tool_call.id.clone();
+            let hover_bg = cx
+                .theme()
+                .colors()
+                .element_hover
+                .opacity(if in_group { 0.5 } else { 0.6 });
             this.cursor(CursorStyle::PointingHand)
-                .hover(|style| style.bg(cx.theme().colors().element_hover.opacity(0.5)))
+                .hover(move |style| style.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.entry_view_state.update(cx, |state, _cx| {
                         state.toggle_tool_call_expansion(&tool_call_id);
@@ -201,13 +237,23 @@ pub fn render_compact_tool_row(
                     )
                 })
                 .when(expandable, |this| {
-                    this.child(
-                        div().visible_on_hover(row_group_name).child(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        ),
-                    )
+                    if in_group {
+                        this.child(
+                            div().visible_on_hover(row_group_name).child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    } else {
+                        this.child(
+                            div().opacity(0.65).child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    }
                 }),
         );
 
@@ -215,6 +261,112 @@ pub fn render_compact_tool_row(
         wrap_in_group_rail(thread_view, row.into_any_element(), cx)
     } else {
         div().w_full().px_5().py_0p5().child(row).into_any_element()
+    }
+}
+
+pub fn render_compact_narration(
+    thread_view: &ThreadView,
+    entry_ix: usize,
+    message: &AssistantMessage,
+    in_group: bool,
+    window: &Window,
+    cx: &Context<ThreadView>,
+) -> AnyElement {
+    let mut markdown_style =
+        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx);
+    markdown_style.base_text_style.font_size = thread_view.tool_name_font_size().into();
+    markdown_style.inline_code.font_size = Some(thread_view.tool_name_font_size().into());
+
+    let mut rendered_chunks: Vec<AnyElement> = Vec::new();
+    for (chunk_ix, chunk) in message.chunks.iter().enumerate() {
+        match chunk {
+            AssistantMessageChunk::Message { block, .. } => {
+                if !block.visible_content(cx) {
+                    continue;
+                }
+                let block_elements: Vec<AnyElement> = block
+                    .blocks()
+                    .filter(|content| content.visible_content(cx))
+                    .filter_map(|content| {
+                        if let Some(markdown) = content.markdown() {
+                            Some(
+                                thread_view
+                                    .render_markdown(markdown.clone(), markdown_style.clone(), cx)
+                                    .into_any_element(),
+                            )
+                        } else if let Some(link) = content.resource_link() {
+                            Some(
+                                Label::new(link.name.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .into_any_element(),
+                            )
+                        } else if let Some((resource, _)) = content.embedded_resource() {
+                            let uri = match &resource.resource {
+                                acp_v2::EmbeddedResourceResource::TextResourceContents(text) => {
+                                    text.uri.clone()
+                                }
+                                acp_v2::EmbeddedResourceResource::BlobResourceContents(blob) => {
+                                    blob.uri.clone()
+                                }
+                                _ => return None,
+                            };
+                            Some(
+                                Label::new(uri)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .into_any_element(),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                if !block_elements.is_empty() {
+                    rendered_chunks.push(
+                        v_flex()
+                            .id(("compact-narration-chunk", chunk_ix))
+                            .w_full()
+                            .gap_1p5()
+                            .children(block_elements)
+                            .into_any_element(),
+                    );
+                }
+            }
+            AssistantMessageChunk::Thought { block, .. } => {
+                if block.visible_content(cx) {
+                    rendered_chunks.push(thread_view.render_thinking_block(
+                        entry_ix, chunk_ix, block, window, cx,
+                    ));
+                }
+            }
+        }
+    }
+
+    if rendered_chunks.is_empty() {
+        return render_empty();
+    }
+
+    let focus_handle = thread_view
+        .entry_view_state
+        .read(cx)
+        .entry(entry_ix)
+        .and_then(|entry| entry.focus_handle(cx));
+
+    let body = v_flex()
+        .w_full()
+        .py_1()
+        .px_1p5()
+        .gap_1p5()
+        .children(rendered_chunks)
+        .when_some(focus_handle, |this, handle| this.track_focus(&handle))
+        .into_any_element();
+
+    if in_group {
+        wrap_in_group_rail(thread_view, body, cx)
+    } else {
+        wrap_in_live_narration_rail(thread_view, body, cx)
     }
 }
 
@@ -298,6 +450,31 @@ pub fn wrap_in_group_rail(
                 .child(child),
         )
         .into_any_element()
+}
+
+fn wrap_in_live_narration_rail(
+    thread_view: &ThreadView,
+    child: AnyElement,
+    cx: &Context<ThreadView>,
+) -> AnyElement {
+    div()
+        .w_full()
+        .pl_7()
+        .pr_5()
+        .py_0p5()
+        .child(
+            div()
+                .w_full()
+                .pl_2p5()
+                .border_l_1()
+                .border_color(thread_view.tool_card_border_color(cx).opacity(0.45))
+                .child(child),
+        )
+        .into_any_element()
+}
+
+pub fn wrap_final_response_spacing(child: AnyElement) -> AnyElement {
+    div().w_full().pt_3().child(child).into_any_element()
 }
 
 pub fn wrap_group_header_and_first_item(header: AnyElement, first_item: AnyElement) -> AnyElement {

@@ -8819,6 +8819,7 @@ impl ThreadView {
                     let view = view.clone();
                     cx.defer(move |cx| {
                         view.update(cx, |this, cx| {
+                            crate::custom_compact_acp::ensure_entry_visible(this, entry_ix, cx);
                             this.list_state.scroll_to(gpui::ListOffset {
                                 item_ix: entry_ix,
                                 offset_in_item: gpui::px(0.),
@@ -9086,7 +9087,7 @@ impl ThreadView {
         )
     }
 
-    fn render_thinking_block(
+    pub(crate) fn render_thinking_block(
         &self,
         entry_ix: usize,
         chunk_ix: usize,
@@ -13523,7 +13524,7 @@ impl ThreadView {
             .dismiss_action(self.dismiss_error_button(cx))
     }
 
-    fn render_markdown(
+    pub(crate) fn render_markdown(
         &self,
         markdown: Entity<Markdown>,
         style: MarkdownStyle,

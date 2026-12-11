@@ -353,6 +353,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub expand_terminal_card: Option<bool>,
+    /// Whether to group consecutive completed ACP tool calls into a single collapsible summary row
+    /// and collapse individual tool cards to single-line headers until clicked.
+    ///
+    /// Default: false
+    pub compact_acp_steps: Option<bool>,
     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).

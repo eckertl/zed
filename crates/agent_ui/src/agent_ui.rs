@@ -7,6 +7,7 @@ mod completion_provider;
 mod config_options;
 mod context_server_configuration;
 pub(crate) mod conversation_view;
+mod custom_compact_acp;
 mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
@@ -1169,6 +1170,7 @@ mod tests {
             enable_feedback: false,
             expand_edit_card: true,
             expand_terminal_card: true,
+            compact_acp_steps: false,
             terminal_init_command: None,
             cancel_generation_on_terminal_stop: true,
             use_modifier_to_send: true,

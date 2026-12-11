@@ -815,6 +815,7 @@ pub struct ThreadView {
     dismissed_skill_loading_issues: HashSet<SkillLoadingIssue>,
     pub(crate) thread_search_bar: Option<Entity<super::thread_search_bar::ThreadSearchBar>>,
     pub(crate) thread_search_visible: bool,
+    pub(crate) compact_acp: crate::custom_compact_acp::CompactAcpState,
 }
 impl Focusable for ThreadView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1063,6 +1064,7 @@ impl ThreadView {
                 cx.notify();
             }
         }));
+        crate::custom_compact_acp::register_subscriptions(&thread, &mut subscriptions, cx);
 
         let has_slash_completions = session_capabilities.read().has_slash_completions();
         let placeholder = placeholder_text(agent_display_name.as_ref(), has_slash_completions);
@@ -1390,6 +1392,7 @@ impl ThreadView {
             dismissed_skill_loading_issues: HashSet::default(),
             thread_search_bar: None,
             thread_search_visible: false,
+            compact_acp: Default::default(),
         };
 
         this.sync_reported_activity(cx);
@@ -1627,7 +1630,7 @@ impl ThreadView {
         !self.message_queue.is_empty()
     }
 
-    fn materialize_tool_call_views(
+    pub(crate) fn materialize_tool_call_views(
         &mut self,
         entry_ix: usize,
         window: &mut Window,
@@ -1649,14 +1652,22 @@ impl ThreadView {
     ) {
         match &event.view_event {
             ViewEvent::NewDiff(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_edit_card {
+                let settings = AgentSettings::get_global(cx);
+                if crate::custom_compact_acp::policy::initial_expanded_state(
+                    settings,
+                    settings.expand_edit_card,
+                ) {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
                 }
             }
             ViewEvent::NewTerminal(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_terminal_card {
+                let settings = AgentSettings::get_global(cx);
+                if crate::custom_compact_acp::policy::initial_expanded_state(
+                    settings,
+                    settings.expand_terminal_card,
+                ) {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
@@ -7684,10 +7695,10 @@ impl ThreadView {
         list(
             self.list_state.clone(),
             cx.processor(move |this, index: usize, window, cx| {
-                let entries = this.thread.read(cx).entries();
-                if let Some(entry) = entries.get(index) {
-                    let rendered = this.render_entry(index, entries.len(), entry, window, cx);
-                    centered_container(rendered.into_any_element()).into_any_element()
+                if index < this.thread.read(cx).entries().len() {
+                    let rendered =
+                        crate::custom_compact_acp::render_entry_or_group(this, index, window, cx);
+                    centered_container(rendered).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
@@ -7702,7 +7713,7 @@ impl ThreadView {
         .flex_grow_1()
     }
 
-    fn render_entry(
+    pub(crate) fn render_entry(
         &self,
         entry_ix: usize,
         total_entries: usize,
@@ -8760,7 +8771,7 @@ impl ThreadView {
         }
     }
 
-    fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_thread_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.thread_search_visible {
             return;
         }
@@ -12998,11 +13009,11 @@ impl ThreadView {
             .blend(cx.theme().colors().editor_foreground.opacity(0.025))
     }
 
-    fn tool_card_border_color(&self, cx: &Context<Self>) -> Hsla {
+    pub(crate) fn tool_card_border_color(&self, cx: &Context<Self>) -> Hsla {
         cx.theme().colors().border.opacity(0.8)
     }
 
-    fn tool_name_font_size(&self) -> Rems {
+    pub(crate) fn tool_name_font_size(&self) -> Rems {
         rems_from_px(13_f32)
     }
 
